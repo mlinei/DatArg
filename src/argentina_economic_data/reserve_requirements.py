@@ -21,7 +21,9 @@ SERIES = {
 }
 
 
-def extract(artifact: Artifact) -> list[dict[str, str]]:
+def extract(
+    artifact: Artifact, *, provisional_periods: set[str] | None = None,
+) -> list[dict[str, str]]:
     values: dict[str, dict[str, Decimal]] = {code: {} for code in SERIES}
     try:
         with artifact.path.open(encoding="latin-1", errors="replace") as handle:
@@ -53,7 +55,9 @@ def extract(artifact: Artifact) -> list[dict[str, str]]:
 
     periods = sorted(next(iter(period_sets.values())))
     while periods and all(values[code][periods[-1]] == 0 for code in SERIES):
-        periods.pop()
+        period = periods.pop()
+        if provisional_periods is not None:
+            provisional_periods.add(period)
     if not periods:
         raise PipelineError("encajes BCRA: la fuente sólo contiene observaciones provisionales")
 
@@ -75,7 +79,10 @@ def extract(artifact: Artifact) -> list[dict[str, str]]:
     return records
 
 
-def promote(records: list[dict[str, str]], root: Path, run_id: str) -> dict[str, object]:
+def promote(
+    records: list[dict[str, str]], root: Path, run_id: str, *,
+    provisional_periods: set[str] | None = None,
+) -> dict[str, object]:
     records.sort(key=lambda row: (row["series_id"], row["period"]))
     keys = [(row["series_id"], row["period"]) for row in records]
     if len(keys) != len(set(keys)):
@@ -97,23 +104,31 @@ def promote(records: list[dict[str, str]], root: Path, run_id: str) -> dict[str,
     log_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / "reserve_requirements.csv"
 
-    old: dict[tuple[str, str], str] = {}
+    old: dict[tuple[str, str], dict[str, str]] = {}
     if target.exists():
         with target.open(encoding="utf-8", newline="") as handle:
-            old = {(row["series_id"], row["period"]): row["value"] for row in csv.DictReader(handle)}
-    new = {(row["series_id"], row["period"]): row["value"] for row in records}
-    if old.keys() - new.keys():
+            old = {(row["series_id"], row["period"]): row for row in csv.DictReader(handle)}
+    new = {(row["series_id"], row["period"]): row for row in records}
+    missing = old.keys() - new.keys()
+    placeholders = provisional_periods or set()
+    if any(series_id not in by_series or period not in placeholders for series_id, period in missing):
         raise PipelineError("encajes BCRA: la fuente eliminó observaciones existentes")
+
+    retained_periods = {period for _, period in missing}
+    if any((series_id, period) not in missing for period in retained_periods for series_id in by_series):
+        raise PipelineError("encajes BCRA: el panel publicado para un período provisional está incompleto")
+    output = [new[key] if key in new else old[key] for key in sorted(new.keys() | missing)]
 
     report = {
         "run_id": run_id,
-        "rows": len(records),
+        "rows": len(output),
         "series": len(by_series),
-        "min_period": min(row["period"] for row in records),
-        "max_period": max(row["period"] for row in records),
+        "min_period": min(row["period"] for row in output),
+        "max_period": max(row["period"] for row in output),
         "created": len(new.keys() - old.keys()),
-        "deleted": len(old.keys() - new.keys()),
-        "modified": sum(old[key] != new[key] for key in old.keys() & new.keys()),
+        "deleted": 0,
+        "modified": sum(old[key]["value"] != new[key]["value"] for key in old.keys() & new.keys()),
+        "retained_provisional_periods": sorted(retained_periods),
     }
 
     fd, temporary = tempfile.mkstemp(prefix="reserve-requirements-", suffix=".csv", dir=target_dir)
@@ -121,7 +136,7 @@ def promote(records: list[dict[str, str]], root: Path, run_id: str) -> dict[str,
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=OUTPUT_COLUMNS)
             writer.writeheader()
-            writer.writerows(records)
+            writer.writerows(output)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, target)
@@ -139,4 +154,6 @@ def promote(records: list[dict[str, str]], root: Path, run_id: str) -> dict[str,
 def run(root: Path, source_file: Path | None = None) -> dict[str, object]:
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     artifact = acquire(SOURCE_ID, SOURCE_URL, root / "data" / "raw", source_file)
-    return promote(extract(artifact), root, run_id)
+    provisional_periods: set[str] = set()
+    records = extract(artifact, provisional_periods=provisional_periods)
+    return promote(records, root, run_id, provisional_periods=provisional_periods)
